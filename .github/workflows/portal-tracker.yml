@@ -1,4 +1,5 @@
 name: Portal tracker
+# Runs tracker.py every 15 minutes. See README.md.
 
 on:
   schedule:
