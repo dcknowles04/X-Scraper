@@ -1,9 +1,10 @@
 name: Portal tracker
 
 on:
-  schedule:
-    # Every 15 minutes, offset from :00 to dodge the top-of-hour Actions rush.
-    - cron: "7,22,37,52 * * * *"
+  # Schedule paused until secrets are set; uncomment to enable.
+  # schedule:
+  #   # Every 15 minutes, offset from :00 to dodge the top-of-hour Actions rush.
+  #   - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
