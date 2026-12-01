@@ -274,6 +274,18 @@ def telegram_send(token, chat_id, text, disable_preview, dry_run):
     raise TelegramError("still rate limited after retries")
 
 
+def bot_username(token):
+    """Best-effort @username of the bot this token belongs to (for log messages)."""
+    try:
+        status, _, body = http_request(f"{TELEGRAM_API_BASE}/bot{token}/getMe")
+        resp = json.loads(body) if body else {}
+        if status == 200 and resp.get("ok"):
+            return "@" + resp["result"]["username"]
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+    return None
+
+
 def detect_chat_id(token):
     """Return the chat ID of the most recent chat that messaged the bot, or None."""
     status, _, body = http_request(f"{TELEGRAM_API_BASE}/bot{token}/getUpdates")
@@ -330,8 +342,10 @@ def main():
             try:
                 chat_id = detect_chat_id(tg_token)
                 if not chat_id:
-                    warn("No Telegram chat found yet: open your bot in Telegram and send it any "
-                         "message, then run again. (Skipping the X search so nothing is wasted.)")
+                    name = bot_username(tg_token) or "your bot"
+                    warn(f"No Telegram chat found yet: TELEGRAM_BOT_TOKEN belongs to {name}. "
+                         f"Open {name} in Telegram and send it any message, then run again. "
+                         "(Skipping the X search so nothing is wasted.)")
                     return 0
                 telegram_send(tg_token, chat_id,
                               "✅ Portal tracker connected. New transfer portal posts from X "

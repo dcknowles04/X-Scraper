@@ -336,11 +336,14 @@ class TrackerTest(unittest.TestCase):
     def test_no_chat_yet_skips_x_search(self):
         tg = MockServer()
         self.addCleanup(tg.close)
-        tg.responses = [(200, {"ok": True, "result": []})]
+        tg.responses = [(200, {"ok": True, "result": []}),
+                        (200, {"ok": True, "result": {"id": 123, "username": "my_portal_bot"}})]
         proc, _ = self.run_tracker(dry_run=False, TELEGRAM_API_BASE=tg.url,
                                    TELEGRAM_BOT_TOKEN="123:abc")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("::warning::No Telegram chat found yet", proc.stdout)
+        self.assertIn("belongs to @my_portal_bot", proc.stdout)
+        self.assertEqual(tg.requests[1]["path"], "/bot123:abc/getMe")
         self.assertEqual(self.x.requests, [])
         self.assertFalse(os.path.exists(self.state_file))
 
