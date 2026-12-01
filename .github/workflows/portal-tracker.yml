@@ -1,10 +1,12 @@
 name: Portal tracker
-# Runs tracker.py every 15 minutes. See README.md.
+# Sends a daily Excel report of transfer portal posts at ~7 AM Eastern. See README.md.
 
 on:
   schedule:
-    # Every 15 minutes, offset from :00 to dodge the top-of-hour Actions rush.
-    - cron: "7,22,37,52 * * * *"
+    # 11:05, 12:05 and 13:05 UTC. Cron is UTC-only, so tracker.py sends the
+    # report on the first of these at or after 7 AM Eastern (EDT or EST) and
+    # skips the rest; the extra slot covers a delayed or dropped run.
+    - cron: "5 11,12,13 * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,12 +27,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Search X and send to Telegram
+      - name: Build and send daily report
         env:
           X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          MAX_POSTS_PER_RUN: ${{ vars.MAX_POSTS_PER_RUN || '300' }}
+          MAX_POSTS_PER_RUN: ${{ vars.MAX_POSTS_PER_RUN || '1000' }}
         run: python tracker.py
 
       - name: Commit state.json if it changed

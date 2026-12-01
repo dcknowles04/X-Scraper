@@ -1,30 +1,45 @@
 #!/usr/bin/env python3
-"""College football transfer portal tracker.
+"""College football transfer portal tracker: daily Excel report.
 
-Searches X (Twitter) recent search for new transfer-portal posts and forwards
-each one to a Telegram chat. Designed to run every 15 minutes on GitHub Actions.
-Standard library only.
+Once a day (7 AM US Eastern), searches X recent search for transfer-portal posts
+published since the last report, builds an .xlsx file (posted time, poster name,
+@handle, post text, link) and sends it to a Telegram chat. Designed to run on
+GitHub Actions. Standard library only.
 
 Environment variables:
   X_BEARER_TOKEN       X API v2 bearer token (required)
   TELEGRAM_BOT_TOKEN   Telegram bot token (required unless DRY_RUN=1)
   TELEGRAM_CHAT_ID     Telegram chat ID (optional: if unset, the chat that most
                        recently messaged the bot is detected and saved in state.json)
-  MAX_POSTS_PER_RUN    Cost cap on posts read per run (default 300)
-  DRY_RUN=1            Print messages to stdout instead of sending them
-                       (state.json is still updated)
+  MAX_POSTS_PER_RUN    Cost cap on posts read per report (default 1000)
+  DRY_RUN=1            Write the .xlsx to REPORT_DIR (default: current directory)
+                       and print the caption instead of sending (state.json is
+                       still updated)
   STATE_FILE           Path of the state file (default: state.json next to this script)
+  GITHUB_EVENT_NAME    Set by GitHub Actions. On "schedule" runs the report is
+                       only sent once per day, at or after REPORT_HOUR_ET.
 """
 
 import datetime as dt
 import html
+import io
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+import zipfile
+from xml.sax.saxutils import escape as xml_escape
+
+try:
+    from zoneinfo import ZoneInfo
+    EASTERN = ZoneInfo("America/New_York")
+except Exception:  # noqa: BLE001 - no tz database: fall back to UTC
+    EASTERN = dt.timezone.utc
 
 # Edit this to change what gets tracked. Keep it under 512 characters.
 QUERY = (
@@ -40,20 +55,20 @@ STATE_FILE = os.environ.get(
     "STATE_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 )
 
-DEFAULT_MAX_POSTS = 300
-FIRST_RUN_LOOKBACK = dt.timedelta(hours=1)
+# The workflow's cron fires at 11:05, 12:05 and 13:05 UTC. Scheduled runs send
+# the report only once per Eastern date, at or after this hour, which keeps it
+# at ~7 AM across daylight-saving changes and covers a delayed or dropped run.
+REPORT_HOUR_ET = 7
+DEFAULT_MAX_POSTS = 1000
+FIRST_RUN_LOOKBACK = dt.timedelta(hours=24)
 # Recent search rejects a since_id older than 7 days (e.g. after an off-season
 # pause), so fall back to the first-run lookback a little before that.
 SINCE_ID_MAX_AGE = dt.timedelta(days=6, hours=20)
-INDIVIDUAL_LIMIT = 20          # <= this many posts: one message each
-DIGEST_MAX_CHARS = 4000        # digest messages stay under this (Telegram max is 4096)
-DIGEST_HEADER_RESERVE = 100    # room kept for the "digest part i/n" header
-SEND_DELAY = 1.1               # seconds between Telegram messages
 TELEGRAM_MAX_RETRIES = 5
-HTTP_TIMEOUT = 30
+HTTP_TIMEOUT = 60
 TWITTER_EPOCH_MS = 1288834974657
-USER_AGENT = "portal-tracker/1.0"
-DRY_RUN_MARKER = "===== DRY_RUN MESSAGE"
+USER_AGENT = "portal-tracker/2.0"
+DRY_RUN_MARKER = "===== DRY_RUN"
 
 
 class XRateLimited(Exception):
@@ -77,13 +92,19 @@ def warn(msg):
     print(f"::warning::{msg}", flush=True)
 
 
-def tg_len(text):
-    """Length as Telegram counts it (UTF-16 code units)."""
-    return len(text.encode("utf-16-le")) // 2
-
-
 def esc(text):
     return html.escape(str(text), quote=True)
+
+
+def env(name):
+    return os.environ.get(name, "").strip()
+
+
+def utc_now():
+    fake = env("FAKE_NOW")  # tests only
+    if fake:
+        return dt.datetime.strptime(fake, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    return dt.datetime.now(dt.timezone.utc)
 
 
 # ---------------------------------------------------------------- state
@@ -101,7 +122,7 @@ def load_state():
 
 
 def save_state(state):
-    state["updated_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state["updated_at"] = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2, sort_keys=True)
@@ -112,6 +133,17 @@ def save_state(state):
 def snowflake_time(post_id):
     ms = (int(post_id) >> 22) + TWITTER_EPOCH_MS
     return dt.datetime.fromtimestamp(ms / 1000, tz=dt.timezone.utc)
+
+
+def post_time(post):
+    raw = post.get("created_at")
+    if raw:
+        try:
+            return dt.datetime.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S").replace(
+                tzinfo=dt.timezone.utc)
+        except ValueError:
+            pass
+    return snowflake_time(post["id"])
 
 
 # ---------------------------------------------------------------- http
@@ -130,7 +162,7 @@ def http_request(url, headers=None, data=None, method="GET"):
 # ---------------------------------------------------------------- X search
 
 def search_posts(bearer, since_id, start_time, max_posts):
-    """Return (posts, users_by_id, cap_hit). Posts are deduplicated, unordered."""
+    """Return (posts newest-first, users_by_id, cap_hit)."""
     posts = {}
     users = {}
     next_token = None
@@ -192,86 +224,208 @@ def search_posts(bearer, since_id, start_time, max_posts):
     return ordered[:max_posts], users, cap_hit
 
 
-# ---------------------------------------------------------------- formatting
+# ---------------------------------------------------------------- excel
 
-def format_post(post, users, limit):
-    author = users.get(post.get("author_id")) or {}
-    handle = author.get("username")
-    name = author.get("name") or handle or "Unknown author"
-    url = f"https://x.com/{handle or 'i'}/status/{post['id']}"
-    head = f"<b>{esc(name)}</b>" + (f" (@{esc(handle)})" if handle else "")
-    link = f'<a href="{esc(url)}">View post on X</a>'
-
-    text = post.get("text", "")
-    while True:
-        msg = f"{head}\n{esc(text)}\n{link}"
-        if tg_len(msg) <= limit or not text:
-            return msg
-        text = text[: int(len(text) * 0.8)].rstrip() + "…"
+_ILLEGAL_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+XLSX_COLUMNS = [("Posted (ET)", 20), ("Name", 26), ("Handle", 20), ("Post", 90), ("Link", 52)]
+SHEET_NAME = "Portal posts"
+NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+NS_PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 
-def pack_digests(entries):
-    """entries: list of (post_id, formatted_text), oldest first.
+def xml_text(value):
+    return xml_escape(_ILLEGAL_XML.sub("", str(value)), {'"': "&quot;"})
 
-    Returns list of (last_post_id, message_text), each under DIGEST_MAX_CHARS.
-    """
-    sep = "\n\n"
-    body_limit = DIGEST_MAX_CHARS - DIGEST_HEADER_RESERVE
-    chunks, cur, cur_len = [], [], 0
-    for post_id, text in entries:
-        add = tg_len(text) + (len(sep) if cur else 0)
-        if cur and cur_len + add > body_limit:
-            chunks.append(cur)
-            cur, cur_len = [], 0
-            add = tg_len(text)
-        cur.append((post_id, text))
-        cur_len += add
-    if cur:
-        chunks.append(cur)
 
-    total = len(entries)
-    messages = []
-    for i, chunk in enumerate(chunks, 1):
-        header = f"🏈 <b>Transfer portal digest</b> ({total} new posts) · part {i}/{len(chunks)}"
-        msg = header + sep + sep.join(t for _, t in chunk)
-        assert tg_len(msg) <= DIGEST_MAX_CHARS, "digest packing overflow"
-        messages.append((chunk[-1][0], msg))
-    return messages
+def excel_serial(when):
+    """Naive local datetime -> Excel date serial number."""
+    return (when - dt.datetime(1899, 12, 30)).total_seconds() / 86400
+
+
+def col_letter(i):
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i]
+
+
+def report_rows(posts, users):
+    """posts oldest-first -> list of dicts for build_xlsx."""
+    rows = []
+    for p in posts:
+        author = users.get(p.get("author_id")) or {}
+        handle = author.get("username")
+        rows.append({
+            "posted": post_time(p).astimezone(EASTERN).replace(tzinfo=None),
+            "name": author.get("name") or handle or "Unknown",
+            "handle": f"@{handle}" if handle else "",
+            "text": p.get("text", ""),
+            "url": f"https://x.com/{handle or 'i'}/status/{p['id']}",
+        })
+    return rows
+
+
+def build_xlsx(rows):
+    """Build a one-sheet .xlsx (bytes). Style ids: 1 header, 2 date, 3 wrap, 4 link, 5 top."""
+    last = len(rows) + 1
+    ref = f"A1:{col_letter(len(XLSX_COLUMNS) - 1)}{last}"
+
+    def cell(r, c, value, style):
+        return (f'<c r="{col_letter(c)}{r}" t="inlineStr" s="{style}">'
+                f'<is><t xml:space="preserve">{xml_text(value)}</t></is></c>')
+
+    out = [f'<row r="1">' + "".join(cell(1, i, name, 1) for i, (name, _) in enumerate(XLSX_COLUMNS))
+           + "</row>"]
+    links = []
+    for n, row in enumerate(rows, 2):
+        links.append(f'<hyperlink ref="E{n}" r:id="rId{n - 1}"/>')
+        out.append(
+            f'<row r="{n}">'
+            f'<c r="A{n}" s="2"><v>{excel_serial(row["posted"]):.10f}</v></c>'
+            + cell(n, 1, row["name"], 5) + cell(n, 2, row["handle"], 5)
+            + cell(n, 3, row["text"], 3) + cell(n, 4, row["url"], 4) + "</row>")
+
+    cols = "".join(f'<col min="{i + 1}" max="{i + 1}" width="{w}" customWidth="1"/>'
+                   for i, (_, w) in enumerate(XLSX_COLUMNS))
+    sheet = (
+        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_REL}">'
+        f'<dimension ref="{ref}"/>'
+        '<sheetViews><sheetView workbookViewId="0">'
+        '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+        '</sheetView></sheetViews>'
+        '<sheetFormatPr defaultRowHeight="15"/>'
+        f'<cols>{cols}</cols>'
+        f'<sheetData>{"".join(out)}</sheetData>'
+        f'<autoFilter ref="{ref}"/>'
+        + (f'<hyperlinks>{"".join(links)}</hyperlinks>' if links else "")
+        + '</worksheet>')
+    sheet_rels = (
+        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<Relationships xmlns="{NS_PKG}">'
+        + "".join(f'<Relationship Id="rId{n}" Type="{NS_REL}/hyperlink" '
+                  f'Target="{xml_text(row["url"])}" TargetMode="External"/>'
+                  for n, row in enumerate(rows, 1))
+        + '</Relationships>')
+    workbook = (
+        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_REL}">'
+        f'<sheets><sheet name="{SHEET_NAME}" sheetId="1" r:id="rId1"/></sheets>'
+        '<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'
+        f"'{SHEET_NAME}'!$A$1:$E${last}</definedName></definedNames>"
+        '</workbook>')
+    workbook_rels = (
+        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<Relationships xmlns="{NS_PKG}">'
+        f'<Relationship Id="rId1" Type="{NS_REL}/worksheet" Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{NS_REL}/styles" Target="styles.xml"/>'
+        '</Relationships>')
+    styles = (
+        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<styleSheet xmlns="{NS_MAIN}">'
+        '<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd h:mm AM/PM"/></numFmts>'
+        '<fonts count="3">'
+        '<font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font>'
+        '<font><u/><sz val="11"/><color rgb="FF0563C1"/><name val="Calibri"/></font>'
+        '</fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="6">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+        '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" '
+        'applyAlignment="1"><alignment vertical="top"/></xf>'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1">'
+        '<alignment vertical="top" wrapText="1"/></xf>'
+        '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" '
+        'applyAlignment="1"><alignment vertical="top"/></xf>'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1">'
+        '<alignment vertical="top"/></xf>'
+        '</cellXfs>'
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        '</styleSheet>')
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-'
+        'officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.'
+        'openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-'
+        'officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>')
+    root_rels = (
+        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<Relationships xmlns="{NS_PKG}">'
+        f'<Relationship Id="rId1" Type="{NS_REL}/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>')
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", root_rels)
+        z.writestr("xl/workbook.xml", workbook)
+        z.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        z.writestr("xl/styles.xml", styles)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+        z.writestr("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels)
+    return buf.getvalue()
 
 
 # ---------------------------------------------------------------- telegram
 
-def telegram_send(token, chat_id, text, disable_preview, dry_run):
-    if dry_run:
-        print(f"{DRY_RUN_MARKER} (preview={'off' if disable_preview else 'on'}, "
-              f"{tg_len(text)} chars) =====", flush=True)
-        print(text, flush=True)
-        return
-    url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
-    payload = json.dumps({
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "link_preview_options": {"is_disabled": bool(disable_preview)},
-    }).encode("utf-8")
+def telegram_call(token, method, body, content_type):
+    """POST to the Bot API, retrying on 429. Never logs the URL (it holds the token)."""
+    url = f"{TELEGRAM_API_BASE}/bot{token}/{method}"
     for attempt in range(TELEGRAM_MAX_RETRIES + 1):
-        # Never log the URL: it contains the bot token.
-        status, _, body = http_request(
-            url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
-        )
+        status, _, raw = http_request(url, data=body, headers={"Content-Type": content_type},
+                                      method="POST")
         try:
-            resp = json.loads(body) if body else {}
+            resp = json.loads(raw) if raw else {}
         except ValueError:
             resp = {}
         if status == 200 and resp.get("ok"):
-            return
+            return resp
         if status == 429 and attempt < TELEGRAM_MAX_RETRIES:
             wait = (resp.get("parameters") or {}).get("retry_after", 5)
             log(f"Telegram 429, waiting {wait}s before retrying")
             time.sleep(float(wait))
             continue
-        raise TelegramError(f"HTTP {status}: {resp.get('description') or body[:500]!r}")
+        raise TelegramError(f"{method} HTTP {status}: {resp.get('description') or raw[:500]!r}")
     raise TelegramError("still rate limited after retries")
+
+
+def telegram_send(token, chat_id, text, dry_run):
+    if dry_run:
+        print(f"{DRY_RUN_MARKER} MESSAGE =====\n{text}", flush=True)
+        return
+    body = json.dumps({"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+                       "link_preview_options": {"is_disabled": True}}).encode("utf-8")
+    telegram_call(token, "sendMessage", body, "application/json")
+
+
+def telegram_send_document(token, chat_id, filename, content, caption, dry_run):
+    if dry_run:
+        path = os.path.join(env("REPORT_DIR") or ".", filename)
+        with open(path, "wb") as f:
+            f.write(content)
+        print(f"{DRY_RUN_MARKER} DOCUMENT {path} =====\n{caption}", flush=True)
+        return
+    boundary = uuid.uuid4().hex
+    parts = []
+    for name, value in (("chat_id", chat_id), ("caption", caption), ("parse_mode", "HTML")):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                     f"{value}\r\n".encode("utf-8"))
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+        "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+        .encode("utf-8") + content + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    telegram_call(token, "sendDocument", b"".join(parts),
+                  f"multipart/form-data; boundary={boundary}")
 
 
 def bot_username(token):
@@ -305,8 +459,8 @@ def detect_chat_id(token):
 
 # ---------------------------------------------------------------- main
 
-def env(name):
-    return os.environ.get(name, "").strip()
+def fmt_et(when):
+    return when.astimezone(EASTERN).strftime("%b %-d, %-I:%M %p")
 
 
 def main():
@@ -323,7 +477,7 @@ def main():
         log(f"ERROR: missing environment variable(s): {', '.join(missing)}")
         return 1
 
-    raw_cap = os.environ.get("MAX_POSTS_PER_RUN", "").strip()
+    raw_cap = env("MAX_POSTS_PER_RUN")
     try:
         max_posts = int(raw_cap) if raw_cap else DEFAULT_MAX_POSTS
         if max_posts < 1:
@@ -332,8 +486,19 @@ def main():
         log(f"ERROR: MAX_POSTS_PER_RUN must be a positive integer, got {raw_cap!r}")
         return 1
 
-    now = dt.datetime.now(dt.timezone.utc)
+    now = utc_now()
+    today_et = now.astimezone(EASTERN).date().isoformat()
     state = load_state()
+
+    scheduled = env("GITHUB_EVENT_NAME") == "schedule"
+    if scheduled:
+        hour_et = now.astimezone(EASTERN).hour
+        if hour_et < REPORT_HOUR_ET:
+            log(f"Scheduled run at {hour_et}:xx ET, before {REPORT_HOUR_ET} AM ET; nothing to do")
+            return 0
+        if state.get("last_report_date") == today_et:
+            log(f"Today's report ({today_et}) was already sent; nothing to do")
+            return 0
 
     chat_id = None
     if not dry_run:
@@ -348,19 +513,19 @@ def main():
                          "(Skipping the X search so nothing is wasted.)")
                     return 0
                 telegram_send(tg_token, chat_id,
-                              "✅ Portal tracker connected. New transfer portal posts from X "
-                              "will arrive here every 15 minutes.",
-                              disable_preview=True, dry_run=False)
+                              "✅ Portal tracker connected. A daily Excel report of transfer "
+                              "portal posts will arrive here.", dry_run=False)
             except (TelegramError, urllib.error.URLError, TimeoutError, OSError) as e:
                 log(f"ERROR: could not set up the Telegram chat: {e}")
                 return 1
             state["chat_id"] = chat_id
             save_state(state)
             log(f"Detected Telegram chat {chat_id} and saved it to state.json")
+
     since_id = state.get("since_id")
     start_time = None
     if since_id and snowflake_time(since_id) < now - SINCE_ID_MAX_AGE:
-        log(f"since_id {since_id} is older than ~7 days; falling back to a 1-hour lookback")
+        log(f"since_id {since_id} is older than ~7 days; falling back to a 24-hour lookback")
         since_id = None
     if since_id:
         log(f"Searching for posts newer than {since_id}")
@@ -379,47 +544,34 @@ def main():
 
     log(f"Found {len(posts)} new posts (cap {max_posts}{', HIT' if cap_hit else ''})"
         f"{' [DRY_RUN]' if dry_run else ''}")
-    if not posts:
-        return 0
-
     posts.sort(key=lambda p: int(p["id"]))  # oldest first
-    sent = 0
-    try:
-        if len(posts) <= INDIVIDUAL_LIMIT:
-            for p in posts:
-                if sent and not dry_run:
-                    time.sleep(SEND_DELAY)
-                telegram_send(tg_token, chat_id, format_post(p, users, DIGEST_MAX_CHARS),
-                              disable_preview=False, dry_run=dry_run)
-                sent += 1
-                state["since_id"] = p["id"]
-                save_state(state)
-        else:
-            entries = [(p["id"], format_post(p, users, DIGEST_MAX_CHARS - DIGEST_HEADER_RESERVE))
-                       for p in posts]
-            for last_id, msg in pack_digests(entries):
-                if sent and not dry_run:
-                    time.sleep(SEND_DELAY)
-                telegram_send(tg_token, chat_id, msg, disable_preview=True, dry_run=dry_run)
-                sent += 1
-                state["since_id"] = last_id
-                save_state(state)
 
-        if cap_hit:
-            if not dry_run:
-                time.sleep(SEND_DELAY)
-            telegram_send(
-                tg_token, chat_id,
-                f"⚠️ Hit the cap of {max_posts} posts this run (MAX_POSTS_PER_RUN). "
-                "Some older posts from this window were skipped.",
-                disable_preview=True, dry_run=dry_run,
-            )
-            sent += 1
+    try:
+        if posts:
+            first, last = post_time(posts[0]), post_time(posts[-1])
+            caption = (f"🏈 <b>Transfer portal report</b> · {esc(now.astimezone(EASTERN).strftime('%a %b %-d'))}\n"
+                       f"{len(posts)} post{'s' if len(posts) != 1 else ''}, "
+                       f"{esc(fmt_et(first))} – {esc(fmt_et(last))} ET")
+            if cap_hit:
+                caption += (f"\n⚠️ Hit the {max_posts}-post cap (MAX_POSTS_PER_RUN); "
+                            "older posts in this window were skipped.")
+            filename = f"portal-posts-{today_et}.xlsx"
+            telegram_send_document(tg_token, chat_id, filename,
+                                   build_xlsx(report_rows(posts, users)), caption, dry_run)
+            state["since_id"] = posts[-1]["id"]
+        else:
+            telegram_send(tg_token, chat_id,
+                          "🏈 <b>Transfer portal report</b>: no new posts since the last report.",
+                          dry_run)
     except (TelegramError, urllib.error.URLError, TimeoutError, OSError) as e:
-        log(f"ERROR: Telegram send failed after {sent} messages: {e}")
+        log(f"ERROR: Telegram send failed: {e}")
         return 1
 
-    log(f"Done: {'printed' if dry_run else 'sent'} {sent} Telegram message(s); "
+    if scheduled:
+        state["last_report_date"] = today_et
+    if posts or scheduled:
+        save_state(state)
+    log(f"Done: {'wrote' if dry_run else 'sent'} report with {len(posts)} posts; "
         f"since_id is now {state.get('since_id')}")
     return 0
 
