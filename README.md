@@ -25,35 +25,44 @@ GitHub emails you).
 
 ## Setup
 
-You need three secrets in the repo (**Settings → Secrets and variables →
-Actions**), or set them from a terminal with the `gh` CLI:
+Two secrets are required, added under **Settings → Secrets and variables →
+Actions → New repository secret**:
 
-```bash
-gh secret set X_BEARER_TOKEN
-```
+| Secret | Where it comes from |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | @BotFather (below) |
+| `X_BEARER_TOKEN` | console.x.com (below) |
+
+Or from a terminal (`gh` prompts for the value, so it never lands in your shell
+history or a file):
 
 ```bash
 gh secret set TELEGRAM_BOT_TOKEN
 ```
 
 ```bash
-gh secret set TELEGRAM_CHAT_ID
+gh secret set X_BEARER_TOKEN
 ```
 
-`gh` prompts for each value, so it never lands in your shell history or a file.
+Until both secrets exist, runs log a "Not configured yet" warning and exit
+cleanly. Once they're set, the next scheduled run starts working by itself.
 
-### Telegram bot token and chat ID
+### Telegram bot token (and chat ID, which is automatic)
 
 1. In Telegram, open a chat with **@BotFather**, send `/newbot`, pick a display
    name and a username ending in `bot`. BotFather replies with a token like
    `123456789:AA...` — that's `TELEGRAM_BOT_TOKEN`.
-2. Open a chat with your new bot and send it any message (e.g. `hi`). Bots
-   can't message you until you've messaged them first.
-3. In your browser, open
-   `https://api.telegram.org/bot<TOKEN>/getUpdates` (replace `<TOKEN>`, keep
-   the word `bot` in front). Find `"chat":{"id":123456789,...` — that number
-   is `TELEGRAM_CHAT_ID`. If you see `"result":[]`, send the bot another
-   message and refresh.
+2. Open a chat with your new bot and send it any message (e.g. `hi`).
+
+On its first run the tracker asks Telegram which chat most recently messaged
+the bot, sends that chat a "✅ Portal tracker connected" message, and saves the
+chat ID in `state.json`. Telegram only keeps unread bot messages for 24 hours,
+so if the run warns "No Telegram chat found yet", just message the bot again.
+
+To pin a specific chat instead (e.g. a group), set an optional
+`TELEGRAM_CHAT_ID` secret. You can find a chat's ID by opening
+`https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser and reading
+`"chat":{"id":...}`.
 
 ### X API bearer token
 
@@ -154,5 +163,7 @@ retries, and that a failed send never causes resends.
 
 - GitHub's scheduler is best-effort; runs often start 5–20 minutes late at busy
   times.
-- `state.json` holds only the last seen post ID, so it's safe in a public repo.
-  Tokens live only in GitHub Secrets and are never logged.
+- `state.json` holds only the last seen post ID and your Telegram chat ID. A
+  chat ID alone can't be used to message you (that needs the bot token), so
+  it's safe in a public repo. Tokens live only in GitHub Secrets and are never
+  logged.

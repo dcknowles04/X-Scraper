@@ -8,7 +8,8 @@ Standard library only.
 Environment variables:
   X_BEARER_TOKEN       X API v2 bearer token (required)
   TELEGRAM_BOT_TOKEN   Telegram bot token (required unless DRY_RUN=1)
-  TELEGRAM_CHAT_ID     Telegram chat ID to deliver to (required unless DRY_RUN=1)
+  TELEGRAM_CHAT_ID     Telegram chat ID (optional: if unset, the chat that most
+                       recently messaged the bot is detected and saved in state.json)
   MAX_POSTS_PER_RUN    Cost cap on posts read per run (default 300)
   DRY_RUN=1            Print messages to stdout instead of sending them
                        (state.json is still updated)
@@ -69,6 +70,11 @@ class TelegramError(Exception):
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
+
+
+def warn(msg):
+    # "::warning::" shows up as an annotation on the GitHub Actions run page.
+    print(f"::warning::{msg}", flush=True)
 
 
 def tg_len(text):
@@ -268,23 +274,42 @@ def telegram_send(token, chat_id, text, disable_preview, dry_run):
     raise TelegramError("still rate limited after retries")
 
 
+def detect_chat_id(token):
+    """Return the chat ID of the most recent chat that messaged the bot, or None."""
+    status, _, body = http_request(f"{TELEGRAM_API_BASE}/bot{token}/getUpdates")
+    try:
+        resp = json.loads(body) if body else {}
+    except ValueError:
+        resp = {}
+    if status != 200 or not resp.get("ok"):
+        raise TelegramError(f"getUpdates HTTP {status}: {resp.get('description') or body[:500]!r}")
+    for update in reversed(resp.get("result") or []):
+        for key in ("message", "edited_message", "channel_post", "my_chat_member"):
+            chat = (update.get(key) or {}).get("chat") or {}
+            if "id" in chat:
+                return str(chat["id"])
+    return None
+
+
 # ---------------------------------------------------------------- main
 
-def env_required(name):
-    value = os.environ.get(name, "").strip()
-    if not value:
-        log(f"ERROR: environment variable {name} is not set")
-        sys.exit(1)
-    return value
+def env(name):
+    return os.environ.get(name, "").strip()
 
 
 def main():
-    dry_run = os.environ.get("DRY_RUN", "").strip() == "1"
-    bearer = env_required("X_BEARER_TOKEN")
-    tg_token = chat_id = None
-    if not dry_run:
-        tg_token = env_required("TELEGRAM_BOT_TOKEN")
-        chat_id = env_required("TELEGRAM_CHAT_ID")
+    dry_run = env("DRY_RUN") == "1"
+    bearer = env("X_BEARER_TOKEN")
+    tg_token = env("TELEGRAM_BOT_TOKEN")
+    if not dry_run and not bearer and not tg_token:
+        warn("Not configured yet: add the X_BEARER_TOKEN and TELEGRAM_BOT_TOKEN repository "
+             "secrets. Skipping this run.")
+        return 0
+    missing = [n for n, v in (("X_BEARER_TOKEN", bearer), ("TELEGRAM_BOT_TOKEN", tg_token))
+               if not v and not (dry_run and n == "TELEGRAM_BOT_TOKEN")]
+    if missing:
+        log(f"ERROR: missing environment variable(s): {', '.join(missing)}")
+        return 1
 
     raw_cap = os.environ.get("MAX_POSTS_PER_RUN", "").strip()
     try:
@@ -297,6 +322,27 @@ def main():
 
     now = dt.datetime.now(dt.timezone.utc)
     state = load_state()
+
+    chat_id = None
+    if not dry_run:
+        chat_id = env("TELEGRAM_CHAT_ID") or state.get("chat_id")
+        if not chat_id:
+            try:
+                chat_id = detect_chat_id(tg_token)
+                if not chat_id:
+                    warn("No Telegram chat found yet: open your bot in Telegram and send it any "
+                         "message, then run again. (Skipping the X search so nothing is wasted.)")
+                    return 0
+                telegram_send(tg_token, chat_id,
+                              "✅ Portal tracker connected. New transfer portal posts from X "
+                              "will arrive here every 15 minutes.",
+                              disable_preview=True, dry_run=False)
+            except (TelegramError, urllib.error.URLError, TimeoutError, OSError) as e:
+                log(f"ERROR: could not set up the Telegram chat: {e}")
+                return 1
+            state["chat_id"] = chat_id
+            save_state(state)
+            log(f"Detected Telegram chat {chat_id} and saved it to state.json")
     since_id = state.get("since_id")
     start_time = None
     if since_id and snowflake_time(since_id) < now - SINCE_ID_MAX_AGE:

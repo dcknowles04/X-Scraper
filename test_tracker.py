@@ -99,7 +99,8 @@ class TrackerTest(unittest.TestCase):
 
     def run_tracker(self, dry_run=True, **extra_env):
         env = {k: v for k, v in os.environ.items()
-               if k not in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "MAX_POSTS_PER_RUN", "DRY_RUN")}
+               if k not in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "MAX_POSTS_PER_RUN", "DRY_RUN",
+                            "TELEGRAM_API_BASE")}
         env.update({
             "X_BEARER_TOKEN": "test-bearer",
             "X_SEARCH_URL": self.x.url + "/2/tweets/search/recent",
@@ -286,6 +287,62 @@ class TrackerTest(unittest.TestCase):
         self.assertIn(f"/status/{ids[0]}", body["text"])
         # Third post failed: state points at the second, so only it gets resent.
         self.assertEqual(self.read_state()["since_id"], ids[1])
+
+    def test_not_configured_exits_zero_without_calling_x(self):
+        proc, _ = self.run_tracker(dry_run=False, X_BEARER_TOKEN="")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::warning::Not configured yet", proc.stdout)
+        self.assertEqual(self.x.requests, [])
+
+    def test_partial_config_fails(self):
+        proc, _ = self.run_tracker(dry_run=False)  # X token set, Telegram token missing
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("TELEGRAM_BOT_TOKEN", proc.stderr)
+        self.assertEqual(self.x.requests, [])
+
+    def test_chat_id_autodetected_saved_and_reused(self):
+        tg = MockServer()
+        self.addCleanup(tg.close)
+        ok = (200, {"ok": True, "result": {}})
+        tg.responses = [
+            (200, {"ok": True, "result": [
+                {"update_id": 1, "message": {"chat": {"id": 111}, "text": "old"}},
+                {"update_id": 2, "message": {"chat": {"id": 555, "type": "private"}, "text": "hi"}},
+            ]}),
+            ok, ok,
+        ]
+        post = make_ids(1)[0]
+        self.x.responses = [x_page([(post, "u1", "entered the portal")])]
+        env = dict(dry_run=False, TELEGRAM_API_BASE=tg.url, TELEGRAM_BOT_TOKEN="123:abc")
+        proc, _ = self.run_tracker(**env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(tg.requests[0]["path"], "/bot123:abc/getUpdates")
+        self.assertIn("connected", tg.requests[1]["body"]["text"])
+        self.assertEqual(tg.requests[1]["body"]["chat_id"], "555")
+        self.assertEqual(tg.requests[2]["body"]["chat_id"], "555")
+        self.assertEqual(self.read_state()["chat_id"], "555")
+        self.assertEqual(self.read_state()["since_id"], post)
+
+        # Next run reuses the saved chat without calling getUpdates.
+        tg.requests.clear()
+        newer = make_ids(1, minutes_ago=1)[0]
+        tg.responses = [ok]
+        self.x.responses = [x_page([(newer, "u1", "commits to Texas")])]
+        proc, _ = self.run_tracker(**env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([r["path"] for r in tg.requests], ["/bot123:abc/sendMessage"])
+        self.assertEqual(tg.requests[0]["body"]["chat_id"], "555")
+
+    def test_no_chat_yet_skips_x_search(self):
+        tg = MockServer()
+        self.addCleanup(tg.close)
+        tg.responses = [(200, {"ok": True, "result": []})]
+        proc, _ = self.run_tracker(dry_run=False, TELEGRAM_API_BASE=tg.url,
+                                   TELEGRAM_BOT_TOKEN="123:abc")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::warning::No Telegram chat found yet", proc.stdout)
+        self.assertEqual(self.x.requests, [])
+        self.assertFalse(os.path.exists(self.state_file))
 
 
 if __name__ == "__main__":
