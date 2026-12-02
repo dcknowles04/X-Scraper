@@ -1,5 +1,5 @@
 name: Portal tracker
-# Sends a daily Excel report of transfer portal posts at ~7 AM Eastern. See README.md.
+# Sends a daily Excel report of transfer portal posts at ~7 AM Eastern. See README.md. 
 
 on:
   schedule:
