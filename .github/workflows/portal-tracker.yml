@@ -2,11 +2,15 @@ name: Portal tracker
 # Sends a daily Excel report of transfer portal posts at ~7 AM Eastern. See README.md. 
 
 on:
+  # Main trigger: a Claude scheduled task updates .github/daily-trigger at
+  # 7:02 AM Eastern every day. GitHub's own cron below often drops runs.
+  push:
+    branches: [claude/brave-planck-g1j9z4]
+    paths: [.github/daily-trigger]
   schedule:
-    # 11:05, 12:05 and 13:05 UTC. Cron is UTC-only, so tracker.py sends the
-    # report on the first of these at or after 7 AM Eastern (EDT or EST) and
-    # skips the rest; the extra slot covers a delayed or dropped run.
-    - cron: "5 11,12,13 * * *"
+    # Backup: hourly. tracker.py sends at most one report per day, at or after
+    # 7 AM Eastern, and every other run exits without calling X.
+    - cron: "5 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,7 +25,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Check out the branch tip, not the triggering commit, so a run that
+      # waited in the concurrency queue sees state.json from the run before it.
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v6
         with:

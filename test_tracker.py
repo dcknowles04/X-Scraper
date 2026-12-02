@@ -366,10 +366,28 @@ class TrackerTest(unittest.TestCase):
         self.assertEqual(len(self.x.requests), 2)
         self.assertEqual(self.read_state()["last_report_date"], "2026-12-01")
 
-        # Next day, first slot after 7 AM runs.
-        proc = self.run_tracker(FAKE_NOW="2026-12-02T12:05:00Z", **sched)
+        # A manual run before 7 AM doesn't count as the day's report...
+        proc = self.run_tracker(FAKE_NOW="2026-12-02T10:00:00Z")
         self.assertEqual(len(self.x.requests), 3)
+        self.assertEqual(self.read_state()["last_report_date"], "2026-12-01")
+        # ...but a manual run after 7 AM does, so the backup cron won't resend.
+        proc = self.run_tracker(FAKE_NOW="2026-12-02T12:30:00Z")
         self.assertEqual(self.read_state()["last_report_date"], "2026-12-02")
+        proc = self.run_tracker(FAKE_NOW="2026-12-02T13:05:00Z", **sched)
+        self.assertIn("already sent", proc.stderr)
+        self.assertEqual(len(self.x.requests), 4)
+
+        # Next day: the daily-trigger push is gated the same way.
+        push = dict(GITHUB_EVENT_NAME="push")
+        proc = self.run_tracker(FAKE_NOW="2026-12-03T11:30:00Z", **push)  # 6:30 AM
+        self.assertIn("before 7 AM ET", proc.stderr)
+        self.assertEqual(len(self.x.requests), 4)
+        proc = self.run_tracker(FAKE_NOW="2026-12-03T12:02:00Z", **push)  # 7:02 AM
+        self.assertEqual(len(self.x.requests), 5)
+        self.assertEqual(self.read_state()["last_report_date"], "2026-12-03")
+        proc = self.run_tracker(FAKE_NOW="2026-12-03T12:05:00Z", **sched)  # backup cron
+        self.assertIn("already sent", proc.stderr)
+        self.assertEqual(len(self.x.requests), 5)
 
     def test_daily_schedule_gate_summer_time(self):
         # 11:05 UTC in July = 7:05 AM EDT: the first slot sends the report.

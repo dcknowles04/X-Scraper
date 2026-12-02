@@ -16,8 +16,9 @@ Environment variables:
                        and print the caption instead of sending (state.json is
                        still updated)
   STATE_FILE           Path of the state file (default: state.json next to this script)
-  GITHUB_EVENT_NAME    Set by GitHub Actions. On "schedule" runs the report is
-                       only sent once per day, at or after REPORT_HOUR_ET.
+  GITHUB_EVENT_NAME    Set by GitHub Actions. Automatic runs ("schedule", and
+                       "push" of .github/daily-trigger) send the report only
+                       once per day, at or after REPORT_HOUR_ET.
 """
 
 import datetime as dt
@@ -55,9 +56,9 @@ STATE_FILE = os.environ.get(
     "STATE_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 )
 
-# The workflow's cron fires at 11:05, 12:05 and 13:05 UTC. Scheduled runs send
-# the report only once per Eastern date, at or after this hour, which keeps it
-# at ~7 AM across daylight-saving changes and covers a delayed or dropped run.
+# Automatic runs (a daily push to .github/daily-trigger, plus GitHub's own cron
+# as a backup) send the report only once per Eastern date, at or after this hour.
+# Any run at or after this hour records the date, so later runs that day skip.
 REPORT_HOUR_ET = 7
 DEFAULT_MAX_POSTS = 1000
 FIRST_RUN_LOOKBACK = dt.timedelta(hours=24)
@@ -490,9 +491,9 @@ def main():
     today_et = now.astimezone(EASTERN).date().isoformat()
     state = load_state()
 
-    scheduled = env("GITHUB_EVENT_NAME") == "schedule"
-    if scheduled:
-        hour_et = now.astimezone(EASTERN).hour
+    hour_et = now.astimezone(EASTERN).hour
+    automatic = env("GITHUB_EVENT_NAME") in ("schedule", "push")
+    if automatic:
         if hour_et < REPORT_HOUR_ET:
             log(f"Scheduled run at {hour_et}:xx ET, before {REPORT_HOUR_ET} AM ET; nothing to do")
             return 0
@@ -567,9 +568,10 @@ def main():
         log(f"ERROR: Telegram send failed: {e}")
         return 1
 
-    if scheduled:
+    record_date = hour_et >= REPORT_HOUR_ET and state.get("last_report_date") != today_et
+    if record_date:
         state["last_report_date"] = today_et
-    if posts or scheduled:
+    if posts or record_date:
         save_state(state)
     log(f"Done: {'wrote' if dry_run else 'sent'} report with {len(posts)} posts; "
         f"since_id is now {state.get('since_id')}")
