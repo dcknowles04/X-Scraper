@@ -20,11 +20,12 @@ so you know it's still running.
 
 ## How it works
 
-1. The workflow (`.github/workflows/portal-tracker.yml`) is scheduled at 11:05,
-   12:05 and 13:05 UTC. GitHub cron only speaks UTC, so `tracker.py` sends the
-   report on the first of those runs that's at or after 7 AM Eastern and skips
-   the others. That keeps it at ~7 AM through daylight-saving changes, and the
-   extra slot covers a late or dropped GitHub run. Skipped runs don't touch X.
+1. At 7:02 AM Eastern every day, a Claude scheduled task updates
+   `.github/daily-trigger`, and that push starts the workflow
+   (`.github/workflows/portal-tracker.yml`). GitHub's own cron scheduler
+   dropped nearly every run on this repo, so it's kept only as an hourly
+   backup. `tracker.py` sends at most one report per Eastern date, at or after
+   7 AM; every other automatic run exits without calling X.
 2. The script calls the X API v2 recent search endpoint with the query in
    `tracker.py`, passing `since_id` = the newest post already reported (stored
    in `state.json`), and pages through results with `next_token` up to
@@ -38,8 +39,9 @@ If X rate-limits the request (HTTP 429) the run exits cleanly without changing
 state. Any other X error fails the run (red X in Actions; GitHub emails you).
 
 **Get a report right now:** Actions → Portal tracker → Run workflow. Manual
-runs always send, covering everything since the last report, and don't stop
-the next morning's scheduled report.
+runs always send, covering everything since the last report. One run after
+7 AM counts as that day's report, so the automatic ones skip; it never affects
+the next day's.
 
 ## Setup
 
@@ -120,16 +122,16 @@ real safety net. When it's reached, X returns errors and the workflow fails
 until you raise it or the month rolls over.
 
 **GitHub Actions:** free, because the repo is public (public repos get
-unlimited standard-runner minutes). The workflow runs three short times a day.
+unlimited standard-runner minutes). Backup runs that skip take a few seconds.
 
 ## Changing the time
 
-Edit both:
+Change `REPORT_HOUR_ET` in `tracker.py` (0–23, Eastern), and ask Claude to move
+its scheduled task to a minute or two after that hour. The hourly backup cron
+needs no change.
 
-- `REPORT_HOUR_ET` in `tracker.py` (0–23, Eastern).
-- The cron hours in the workflow: the UTC hour for your time in summer (EDT =
-  UTC−4), winter (EST = UTC−5), and one after as a backup. For 7 AM that's
-  11, 12, 13. For 9 PM it would be `"5 1,2,3 * * *"`.
+If the Claude scheduled task is ever removed, the hourly GitHub cron still
+sends the report on the first run it manages after 7 AM, just less reliably.
 
 ## Editing the search query
 
