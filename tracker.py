@@ -88,6 +88,12 @@ def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 
+def error(msg):
+    # "::error::" shows up as an annotation on the run page and via the checks API.
+    print(f"::error::{msg}", flush=True)
+    log(f"ERROR: {msg}")
+
+
 def warn(msg):
     # "::warning::" shows up as an annotation on the GitHub Actions run page.
     print(f"::warning::{msg}", flush=True)
@@ -475,7 +481,7 @@ def main():
     missing = [n for n, v in (("X_BEARER_TOKEN", bearer), ("TELEGRAM_BOT_TOKEN", tg_token))
                if not v and not (dry_run and n == "TELEGRAM_BOT_TOKEN")]
     if missing:
-        log(f"ERROR: missing environment variable(s): {', '.join(missing)}")
+        error(f"missing environment variable(s): {', '.join(missing)}")
         return 1
 
     raw_cap = env("MAX_POSTS_PER_RUN")
@@ -484,7 +490,7 @@ def main():
         if max_posts < 1:
             raise ValueError
     except ValueError:
-        log(f"ERROR: MAX_POSTS_PER_RUN must be a positive integer, got {raw_cap!r}")
+        error(f"MAX_POSTS_PER_RUN must be a positive integer, got {raw_cap!r}")
         return 1
 
     now = utc_now()
@@ -517,7 +523,7 @@ def main():
                               "✅ Portal tracker connected. A daily Excel report of transfer "
                               "portal posts will arrive here.", dry_run=False)
             except (TelegramError, urllib.error.URLError, TimeoutError, OSError) as e:
-                log(f"ERROR: could not set up the Telegram chat: {e}")
+                error(f"could not set up the Telegram chat: {e}")
                 return 1
             state["chat_id"] = chat_id
             save_state(state)
@@ -540,7 +546,7 @@ def main():
         log(f"X API {e}; exiting without changing state")
         return 0
     except (XApiError, urllib.error.URLError, TimeoutError, OSError) as e:
-        log(f"ERROR: X API request failed: {e}")
+        error(f"X API request failed: {e}")
         return 1
 
     log(f"Found {len(posts)} new posts (cap {max_posts}{', HIT' if cap_hit else ''})"
@@ -565,7 +571,7 @@ def main():
                           "🏈 <b>Transfer portal report</b>: no new posts since the last report.",
                           dry_run)
     except (TelegramError, urllib.error.URLError, TimeoutError, OSError) as e:
-        log(f"ERROR: Telegram send failed: {e}")
+        error(f"Telegram send failed: {e}")
         return 1
 
     record_date = hour_et >= REPORT_HOUR_ET and state.get("last_report_date") != today_et
