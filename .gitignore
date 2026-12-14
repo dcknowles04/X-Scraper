@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 state.json.tmp
 .env
+juco_coaches/cache/
+juco_coaches/scrape.log
+.pytest_cache/
