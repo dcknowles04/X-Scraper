@@ -5,9 +5,10 @@ college's athletics site for the head baseball coach's name and email.
 
 ## Run it
 
-Run from your own computer, not a cloud server. The CCCAA site and the
-`*.prestosports.com` college sites block cloud/datacenter IP addresses
-(Cloudflare "Sorry, you have been blocked").
+Run from your own computer, not a cloud server: the CCCAA site and the
+`*.prestosports.com` college sites block cloud servers entirely. The CCCAA site
+can refuse the script on a home connection too. If it does, see
+"If the CCCAA site refuses the script" below.
 
 ```bash
 cd juco_coaches
