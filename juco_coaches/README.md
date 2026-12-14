@@ -5,7 +5,7 @@ college's athletics site for the head baseball coach's name and email.
 
 ## Run it
 
-Run from a home or office internet connection. The CCCAA site and the
+Run from your own computer, not a cloud server. The CCCAA site and the
 `*.prestosports.com` college sites block cloud/datacenter IP addresses
 (Cloudflare "Sorry, you have been blocked").
 
@@ -21,6 +21,29 @@ athletics_url, cccaa_team_url). Check it before step 2. Fix or fill in any
 ```bash
 python scraper.py programs
 ```
+
+### If the CCCAA site refuses the script
+
+If step 1 stops with an HTTP 403 or a "blocked" message, the site is refusing
+scripted requests. Save the pages from your browser and build the list from
+those files instead:
+
+1. Make a folder: `mkdir saved`
+2. In your browser, open https://cccaa.prestosports.com/sports/bsb/index and
+   go to each page below. Save each one with **File > Save Page As…**, format
+   **Web Page, HTML Only** (Safari: **Page Source**), into `juco_coaches/saved/`.
+   - **Standings**: this gives each team's conference. If standings are split
+     by conference, save each conference's page.
+   - **All Teams**
+   - **About > Member Institutions**: this gives the colleges' website links.
+3. Run:
+
+   ```bash
+   python scraper.py programs --saved-pages saved
+   ```
+
+Any team still missing an `athletics_url` is listed at the end. Fill those in
+by hand in programs.csv.
 
 **Step 2: coaches.** Reads `programs.csv` and writes `coaches.csv`.
 

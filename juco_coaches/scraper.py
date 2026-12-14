@@ -42,7 +42,7 @@ CCCAA_BASEBALL_INDEX = CCCAA_BASE + "/sports/bsb/index"
 
 USER_AGENT = (
     "CA-JUCO-Baseball-Coach-Directory/1.0 "
-    "(python-requests; one-off contact list; 1-2s between requests)"
+    "(one-off contact list for coaching outreach; 1-2s between requests)"
 )
 DELAY_RANGE = (1.0, 2.0)  # seconds between network requests
 TIMEOUT = 25
@@ -122,6 +122,8 @@ class Fetcher:
         if self.refresh or not meta.exists():
             return None
         info = json.loads(meta.read_text())
+        if not _cacheable(info["status"]):
+            return None  # an error page saved by an older version: fetch again
         text = body.read_text(encoding="utf-8", errors="replace") if body.exists() else ""
         return Page(info["final_url"], info["status"], text, from_cache=True)
 
@@ -175,14 +177,14 @@ class Fetcher:
                 try:
                     resp = self._raw_get(robots_url)
                     page = Page(resp.url, resp.status_code, resp.text)
-                    if not (page.status in (401, 403) and _looks_blocked(page.text)):
-                        self._write_cache(robots_url, page)  # never cache a block page
+                    if _cacheable(page.status):
+                        self._write_cache(robots_url, page)
                 except requests.RequestException as exc:
                     log.info("  robots.txt for %s unreachable (%s); assuming allowed", root, exc)
                     page = None
             if page is None:
                 self._robots[root] = None
-            elif page.status in (401, 403) and _looks_blocked(page.text):
+            elif page.status in (401, 403, 429, 503) and _looks_blocked(page.text):
                 raise Blocked(f"{root} returned a block page for robots.txt (HTTP {page.status})")
             elif page.ok:
                 rp.parse(page.text.splitlines())
@@ -210,15 +212,32 @@ class Fetcher:
         ctype = resp.headers.get("Content-Type", "")
         text = resp.text if ("html" in ctype or "text" in ctype or not ctype) else ""
         page = Page(resp.url, resp.status_code, text)
-        if resp.status_code in (401, 403) and _looks_blocked(text):
-            raise Blocked(f"{url} returned a block page (HTTP {resp.status_code})")
-        self._write_cache(url, page)
+        if resp.status_code in (401, 403, 429, 503) and _looks_blocked(text):
+            raise Blocked(f"{url} returned a block page (HTTP {resp.status_code}: "
+                          f"{page_title(text) or 'no title'})")
+        if _cacheable(resp.status_code):
+            self._write_cache(url, page)
+        else:
+            log.info("  %s -> HTTP %s (%s)", url, resp.status_code, page_title(text) or "no title")
         return page
 
 
+def _cacheable(status: int) -> bool:
+    """Cache successes and definite misses; refetch anything else next run."""
+    return 200 <= status < 300 or status in (404, 410)
+
+
+def page_title(text: str) -> str:
+    m = re.search(r"<title[^>]*>(.*?)</title>", text[:20000], re.I | re.S)
+    return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+
+
 def _looks_blocked(text: str) -> bool:
-    t = text[:20000].lower()
-    return ("cloudflare" in t and ("you have been blocked" in t or "attention required" in t)) \
+    """Cloudflare block pages and bot challenges ("Just a moment...")."""
+    t = text[:30000].lower()
+    return any(k in t for k in ("you have been blocked", "attention required! | cloudflare",
+                                "just a moment...", "challenge-platform", "cf-chl",
+                                "enable javascript and cookies to continue")) \
         or "access denied" in t[:2000]
 
 
@@ -635,12 +654,115 @@ def external_site(page: Page, college: str = "") -> str | None:
     return best
 
 
+def _name_key(s: str) -> str:
+    s = s.lower().replace("&", " and ").replace("mt.", "mount").replace("mt ", "mount ")
+    words = re.findall(r"[a-z0-9]+", s)
+    return " ".join(w for w in words if w not in ("college", "community", "the", "of", "cc",
+                                                  "athletics", "baseball", "district"))
+
+
+def same_college(a: str, b: str) -> bool:
+    ka, kb = _name_key(a), _name_key(b)
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    short, long_ = sorted((ka, kb), key=len)
+    return len(short) > 4 and f" {short} " in f" {long_} "
+
+
+def _row_external_site(a: Tag, base: str) -> str:
+    """A website link next to a team link (same table row / list item), if any."""
+    row = a.find_parent(["tr", "li"])
+    if row is None:
+        return ""
+    page = Page(base, 200, str(row))
+    return external_site(page, visible_text(a)) or ""
+
+
+def _external_links(soup: BeautifulSoup, base: str) -> list[tuple[str, str]]:
+    """(link text, site root) for links leaving the CCCAA site (Member Institutions page)."""
+    out = []
+    for a in soup.find_all("a", href=True):
+        href = urljoin(base, a["href"])
+        p = urlparse(href)
+        if p.scheme not in ("http", "https") or "cccaa" in p.netloc \
+                or any(x in p.netloc for x in ("facebook", "twitter", "x.com", "instagram",
+                                                "youtube", "tiktok", "google", "apple.com")):
+            continue
+        text = visible_text(a) or a.get("title") or ""
+        if text:
+            out.append((text, f"{p.scheme}://{p.netloc}/"))
+    return out
+
+
+def _fill_from_member_links(rows, links: list[tuple[str, str]]) -> None:
+    for r in rows:
+        if r["athletics_url"]:
+            continue
+        for text, site in links:
+            if same_college(r["college"], text):
+                r["athletics_url"] = site
+                break
+
+
+def _collect_teams(soup: BeautifulSoup, base: str, teams: dict, use_tables: bool) -> None:
+    if use_tables:
+        for table in soup.find_all("table"):
+            conf = _conference_of(table)
+            for name, team_url in _team_links(table, base):
+                row = _team_row(teams, name, team_url)
+                if conf and not row["conference"]:
+                    row["conference"] = conf
+    for a in soup.find_all("a", href=True):
+        for name, team_url in _team_links(BeautifulSoup(str(a), "lxml"), base):
+            row = _team_row(teams, name, team_url)
+            if not row["athletics_url"]:
+                row["athletics_url"] = _row_external_site(a, base)
+
+
+def _team_row(teams: dict, name: str, team_url: str) -> dict:
+    # The same team can appear under several season URLs; key on the team slug.
+    slug = team_url.rstrip("/").rsplit("/", 1)[-1]
+    return teams.setdefault(slug, {"college": name, "conference": "", "athletics_url": "",
+                                   "cccaa_team_url": team_url})
+
+
+def programs_from_saved(folder: Path) -> list[dict]:
+    """Build the program list from CCCAA pages saved from a web browser."""
+    files = sorted([*folder.glob("*.htm"), *folder.glob("*.html")])
+    if not files:
+        raise SystemExit(f"No .html files in {folder}")
+    teams: dict[str, dict] = {}
+    links: list[tuple[str, str]] = []
+    for f in files:
+        soup = BeautifulSoup(f.read_text(encoding="utf-8", errors="replace"), "lxml")
+        before = len(teams)
+        _collect_teams(soup, CCCAA_BASE, teams, use_tables=True)
+        links += _external_links(soup, CCCAA_BASE)
+        log.info("%s: %d team links (%d new)", f.name,
+                 len(_team_links(soup, CCCAA_BASE)), len(teams) - before)
+    rows = list(teams.values())
+    _fill_from_member_links(rows, links)
+    if not rows:
+        raise SystemExit("Found no CCCAA baseball team links in the saved pages. Save the "
+                         "baseball Standings and All Teams pages (not only the index page).")
+    return sorted(rows, key=lambda r: (r["conference"] or "zzz", r["college"]))
+
+
 def build_programs(fetcher: Fetcher) -> list[dict]:
     log.info("Fetching CCCAA baseball index: %s", CCCAA_BASEBALL_INDEX)
     index = fetcher.get(CCCAA_BASEBALL_INDEX)
     if index is None or not index.ok:
-        raise SystemExit(f"Could not load {CCCAA_BASEBALL_INDEX} "
-                         f"(status {index.status if index else 'n/a'})")
+        status = index.status if index else "no response"
+        title = page_title(index.text) if index else ""
+        raise SystemExit(
+            f"Could not load {CCCAA_BASEBALL_INDEX} (HTTP {status}"
+            f"{', page title: ' + repr(title) if title else ''}).\n"
+            "The CCCAA site is refusing scripted requests. Save its pages from your browser "
+            "and build the list from those instead:\n"
+            "  python scraper.py programs --saved-pages saved\n"
+            "(see README: 'If the CCCAA site refuses the script')")
     isoup = index.soup()
 
     teams: dict[str, dict] = {}  # team URL -> row
@@ -651,14 +773,7 @@ def build_programs(fetcher: Fetcher) -> list[dict]:
         page = fetcher.get(url)
         if not page or not page.ok:
             continue
-        soup = page.soup()
-        for table in soup.find_all("table"):
-            conf = _conference_of(table)
-            for name, team_url in _team_links(table, page.url):
-                row = teams.setdefault(team_url, {"college": name, "conference": "",
-                                                  "athletics_url": "", "cccaa_team_url": team_url})
-                if conf and not row["conference"]:
-                    row["conference"] = conf
+        _collect_teams(page.soup(), page.url, teams, use_tables=True)
         if teams:
             break
     log.info("Standings: %d teams", len(teams))
@@ -669,15 +784,15 @@ def build_programs(fetcher: Fetcher) -> list[dict]:
         page = fetcher.get(url)
         if not page or not page.ok:
             continue
-        for name, team_url in _team_links(page.soup(), page.url):
-            teams.setdefault(team_url, {"college": name, "conference": "",
-                                        "athletics_url": "", "cccaa_team_url": team_url})
+        _collect_teams(page.soup(), page.url, teams, use_tables=False)
     if not all_teams:
         log.warning("No 'All Teams' link found on %s", index.url)
     log.info("After All Teams page: %d teams", len(teams))
 
     # 3. Team pages: the athletics website link.
     for row in sorted(teams.values(), key=lambda r: r["college"]):
+        if row["athletics_url"]:
+            continue
         page = fetcher.get(row["cccaa_team_url"])
         if page and page.ok:
             row["athletics_url"] = external_site(page, row["college"]) or ""
@@ -693,18 +808,7 @@ def build_programs(fetcher: Fetcher) -> list[dict]:
                 page = fetcher.get(url)
                 if not page or not page.ok:
                     continue
-                links = {}
-                for a in page.soup().find_all("a", href=True):
-                    href = urljoin(page.url, a["href"])
-                    if "cccaa" not in urlparse(href).netloc and href.startswith("http"):
-                        links[visible_text(a).lower()] = href
-                for r in missing:
-                    key = r["college"].lower()
-                    for label, href in links.items():
-                        if key and (key in label or label in key) and len(label) > 3:
-                            p = urlparse(href)
-                            r["athletics_url"] = f"{p.scheme}://{p.netloc}/"
-                            break
+                _fill_from_member_links(missing, _external_links(page.soup(), page.url))
 
     if not teams:
         body, _ = fetcher._cache_paths(CCCAA_BASEBALL_INDEX)
@@ -961,8 +1065,8 @@ def setup_logging(verbose: bool) -> None:
     log.addHandler(fh)
 
 
-def cmd_programs(fetcher: Fetcher) -> list[dict]:
-    rows = build_programs(fetcher)
+def cmd_programs(fetcher: Fetcher, saved: Path | None = None) -> list[dict]:
+    rows = programs_from_saved(saved) if saved else build_programs(fetcher)
     write_csv(PROGRAMS_CSV, rows, PROGRAM_FIELDS)
     log.info("Wrote %d programs to %s", len(rows), PROGRAMS_CSV)
     no_conf = [r["college"] for r in rows if not r["conference"]]
@@ -1032,18 +1136,20 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--only", help="scrape just the colleges whose name contains this text")
     ap.add_argument("--programs", type=Path, default=PROGRAMS_CSV,
                     help="program list to read for the coaches step (default programs.csv)")
+    ap.add_argument("--saved-pages", type=Path, metavar="DIR",
+                    help="programs step: read CCCAA pages saved from a browser instead of fetching")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     setup_logging(args.verbose)
     fetcher = Fetcher(refresh=args.refresh)
     try:
         if args.step in ("programs", "all"):
-            cmd_programs(fetcher)
+            cmd_programs(fetcher, args.saved_pages)
         if args.step in ("coaches", "all"):
             cmd_coaches(fetcher, args.only, args.programs)
     except Blocked as exc:
         raise SystemExit(f"Blocked by the site: {exc}\n"
-                         "Run this from a home or office connection; some hosts block cloud/datacenter IPs.")
+                         "For the program list, use --saved-pages (see README).")
 
 
 if __name__ == "__main__":

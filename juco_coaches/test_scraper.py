@@ -209,3 +209,58 @@ def test_external_site_ignores_unrelated_unlabeled_links():
     page = S.Page("https://cccaa.prestosports.com/x", 200,
                   '<a href="https://sponsor.example.com/">Sponsor</a>')
     assert S.external_site(page, "Cuesta") is None
+
+
+# --- caching of errors, block detection ------------------------------------------
+
+def test_cached_error_page_is_ignored(tmp_path):
+    f = seeded_fetcher(tmp_path, {"https://x.example/": (403, "<title>Forbidden</title>")})
+    assert f._read_cache("https://x.example/") is None
+    f2 = seeded_fetcher(tmp_path, {"https://x.example/missing": (404, "nope")})
+    assert f2._read_cache("https://x.example/missing").status == 404
+
+
+@pytest.mark.parametrize("html,blocked", [
+    ("<title>Just a moment...</title><script src='/cdn-cgi/challenge-platform/x'></script>", True),
+    ("<title>Attention Required! | Cloudflare</title>Sorry, you have been blocked", True),
+    ("<title>Forbidden</title>", False),
+])
+def test_block_detection(html, blocked):
+    assert S._looks_blocked(html) is blocked
+
+
+# --- program list from browser-saved pages -----------------------------------------
+
+@pytest.mark.parametrize("a,b,same", [
+    ("Fresno City", "Fresno City College", True),
+    ("Mt. San Antonio", "Mt. San Antonio College", True),
+    ("College of the Canyons", "Canyons", True),
+    ("San Diego City", "San Diego Mesa College", False),
+    ("Cerritos", "Cerro Coso", False),
+])
+def test_same_college(a, b, same):
+    assert S.same_college(a, b) is same
+
+
+def test_programs_from_saved_pages(tmp_path):
+    (tmp_path / "standings.html").write_text("""
+      <h3>Big 8 Conference</h3><table>
+        <tr><td><a href="/sports/bsb/2025-26/teams/sierra">Sierra</a></td></tr>
+        <tr><td><a href="https://cccaa.prestosports.com/sports/bsb/2025-26/teams/fresnocity">Fresno City</a></td></tr>
+      </table>
+      <h3>Coast Conference - South</h3><table>
+        <tr><td><a href="/sports/bsb/2025-26/teams/cabrillo">Cabrillo</a></td></tr></table>""")
+    (tmp_path / "all teams.html").write_text("""<ul>
+        <li><a href="/sports/bsb/2024-25/teams/sierra">Sierra</a>
+            <a href="https://www.sierracollegeathletics.com/">Website</a></li>
+        <li><a href="/sports/bsb/2025-26/teams/merced">Merced</a></li></ul>""")
+    (tmp_path / "members.htm").write_text("""
+        <a href="https://fresnocitycollege.example/athletics/">Fresno City College</a>
+        <a href="https://www.facebook.com/cccaa">Facebook</a>""")
+    rows = {r["college"]: r for r in S.programs_from_saved(tmp_path)}
+    assert set(rows) == {"Sierra", "Fresno City", "Cabrillo", "Merced"}
+    assert rows["Sierra"]["conference"] == "Big 8"
+    assert rows["Sierra"]["athletics_url"] == "https://www.sierracollegeathletics.com/"
+    assert rows["Fresno City"]["athletics_url"] == "https://fresnocitycollege.example/"
+    assert rows["Cabrillo"]["conference"] == "Coast-South"
+    assert rows["Merced"]["conference"] == "" and rows["Merced"]["athletics_url"] == ""
