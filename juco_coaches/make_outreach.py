@@ -9,6 +9,8 @@ import csv
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# Coaches Dylan asked to leave out of the outreach.
+EXCLUDED_COLLEGES = {"El Camino College", "Cerritos College", "Palomar College"}
 
 
 def main() -> None:
@@ -19,7 +21,9 @@ def main() -> None:
     for r in csv.DictReader((HERE / "coaches_directory.csv").open(encoding="utf-8")):
         last = r["head_coach"].split()[-1] if r["head_coach"] else ""
         reason = ""
-        if r["status"] != "found":
+        if r["college"] in EXCLUDED_COLLEGES:
+            reason = "excluded by request"
+        elif r["status"] != "found":
             reason = "email is not the head coach's (" + r["notes"] + ")"
         elif r["email"].endswith(".ecu"):
             reason = "email misprinted in directory (.ecu); confirm the address first"
