@@ -1079,7 +1079,7 @@ def cmd_programs(fetcher: Fetcher, saved: Path | None = None) -> list[dict]:
 
 
 def cmd_coaches(fetcher: Fetcher, only: str | None = None,
-                programs_csv: Path = PROGRAMS_CSV) -> list[dict]:
+                programs_csv: Path = PROGRAMS_CSV, out_csv: Path = COACHES_CSV) -> list[dict]:
     if not programs_csv.exists():
         raise SystemExit(f"{programs_csv} not found; run `python scraper.py programs` first")
     programs = read_csv(programs_csv)
@@ -1107,12 +1107,12 @@ def cmd_coaches(fetcher: Fetcher, only: str | None = None,
                         row["notes"])
         out.append(row)
         if not only:
-            write_csv(COACHES_CSV, out, COACH_FIELDS)  # save progress as we go
+            write_csv(out_csv, out, COACH_FIELDS)  # save progress as we go
     if only:
         for r in out:
             print(r)
         return out
-    write_csv(COACHES_CSV, out, COACH_FIELDS)
+    write_csv(out_csv, out, COACH_FIELDS)
 
     counts = {s: sum(r["status"] == s for r in out) for s in ("found", "fallback", "not_found")}
     print("\n=== Summary ===")
@@ -1120,7 +1120,7 @@ def cmd_coaches(fetcher: Fetcher, only: str | None = None,
     for s, n in counts.items():
         print(f"{s:10} {n}")
     print(f"network requests this run: {fetcher.network_requests}")
-    print(f"results: {COACHES_CSV}   log: {LOG_FILE}")
+    print(f"results: {out_csv}   log: {LOG_FILE}")
     missing = [r for r in out if r["status"] == "not_found"]
     if missing:
         print("\nNot found (look these up by hand):")
@@ -1136,6 +1136,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--only", help="scrape just the colleges whose name contains this text")
     ap.add_argument("--programs", type=Path, default=PROGRAMS_CSV,
                     help="program list to read for the coaches step (default programs.csv)")
+    ap.add_argument("--out", type=Path, default=COACHES_CSV,
+                    help="coaches step: where to write results (default coaches.csv)")
     ap.add_argument("--saved-pages", type=Path, metavar="DIR",
                     help="programs step: read CCCAA pages saved from a browser instead of fetching")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -1146,7 +1148,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.step in ("programs", "all"):
             cmd_programs(fetcher, args.saved_pages)
         if args.step in ("coaches", "all"):
-            cmd_coaches(fetcher, args.only, args.programs)
+            cmd_coaches(fetcher, args.only, args.programs, args.out)
     except Blocked as exc:
         raise SystemExit(f"Blocked by the site: {exc}\n"
                          "For the program list, use --saved-pages (see README).")
